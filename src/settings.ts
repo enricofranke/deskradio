@@ -57,10 +57,12 @@ export const RULES = {
   mixRefill: 5,
   /**
    * YouTube verlangt über manche Proxy-Adressen eine Anmeldung („not a bot“).
-   * Das liegt an der Adresse, nicht am Song: denselben Song nach diesen Pausen
-   * erneut versuchen, jedes Mal über eine andere Adresse.
+   * Das liegt an der Adresse, nicht am Song, und trifft nur einen Teil der
+   * Abrufe: denselben Song nach diesen Pausen erneut versuchen.
    */
-  blockedRetrySeconds: [15, 30, 60, 120],
+  blockedRetrySeconds: [3, 10, 30, 60, 120],
+  /** So oft Titel und Länge eines Wunsches abfragen, wenn die Bot-Prüfung dazwischenkommt. */
+  probeTries: 3,
   skipVoteSeconds: 30,
   /** Pause nach einer Abstimmung zum Überspringen (Song oder Playlist). */
   skipCooldownSeconds: 30,

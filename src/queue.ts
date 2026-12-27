@@ -232,8 +232,28 @@ export function ytDlpError(stderr: string): string | null {
   return line ? line.replace(/^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?/, '').trim() : null;
 }
 
+/**
+ * Zusätzlich zu den Standard-Clients von yt-dlp der eingebettete Player: Ihn
+ * trifft YouTubes Bot-Prüfung nicht. Er liefert keine reine Tonspur, deshalb
+ * ist er nur der Ersatz, wenn die anderen geblockt sind. Videos, die sich
+ * nicht einbetten lassen, hat er nicht.
+ */
+const PLAYER_CLIENTS = ['--extractor-args', 'youtube:player_client=default,web_embedded'];
+/** Am liebsten nur Ton (Opus); sonst ein kleines Bild mit demselben Ton statt 1080p. */
+const AUDIO_FORMAT = 'bestaudio/best[height<=360][protocol^=m3u8]/best[height<=360]/best';
+
 export async function probe(url: string): Promise<TrackInfo> {
-  const json = JSON.parse(await run(['--no-playlist', '--dump-single-json', '--', url], 45_000)) as Record<string, unknown>;
+  let out: string;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      out = await run(['--no-playlist', ...PLAYER_CLIENTS, '--dump-single-json', '--', url], 45_000);
+      break;
+    } catch (error) {
+      // Die Bot-Prüfung trifft zufällig: gleich noch mal fragen, statt den Wunsch abzulehnen.
+      if (attempt >= RULES.probeTries || !blockedByYouTube(String(error))) throw error;
+    }
+  }
+  const json = JSON.parse(out) as Record<string, unknown>;
   return {
     title: typeof json.title === 'string' ? json.title : url,
     duration: Math.round(Number(json.duration) || 0),
@@ -297,6 +317,7 @@ export async function checkWish(link: string, requesterId: string, team: boolean
   try {
     info = await probe(url.href);
   } catch (error) {
+    log.warn('Queue: could not look up the request', { url: url.href, error: String(error) });
     return { error: 'failed', detail: error instanceof Error ? error.message : String(error) };
   }
   // Ohne Länge ist es meist ein Livestream.
@@ -662,7 +683,7 @@ function nextToLoad(): Track | undefined {
   return queue.find(due) ?? list?.buffer.find(due);
 }
 
-/** „Sign in to confirm you're not a bot“: YouTube misstraut der Proxy-Adresse, nicht dem Song. */
+/** „Sign in to confirm you're not a bot“: YouTube misstraut der Proxy-Adresse, nicht dem Song, und das nur bei manchen Abrufen. */
 export function blockedByYouTube(message: string): boolean {
   return /confirm you.?re not a bot|sign in to confirm/i.test(message);
 }
@@ -715,7 +736,7 @@ async function pump(): Promise<void> {
         }, PARTIAL.pollMs);
         let out: string;
         try {
-          out = await run(['--no-playlist', ...filter, '-f', 'bestaudio/best', '--no-progress', '--quiet', '--no-part',
+          out = await run(['--no-playlist', ...PLAYER_CLIENTS, ...filter, '-f', AUDIO_FORMAT, '--no-progress', '--quiet', '--no-part',
             '-o', join(cacheDir(), `${next.id}.%(ext)s`),
             '--print', 'after_move:%(.{filepath,title,duration,thumbnail})j', '--', next.url], timeoutMs, abort.signal);
         } finally {
@@ -747,13 +768,18 @@ async function pump(): Promise<void> {
         const message = String(error);
         const blocked = blockedByYouTube(message);
         const tries = next.attempts ?? 0;
-        // Denselben Song später noch mal, über eine neue Adresse; der laufende Song spielt so lange weiter.
+        // Denselben Song später noch mal; der laufende Song spielt so lange weiter.
         if (blocked && next.status === 'loading' && tries < RULES.blockedRetrySeconds.length) {
           const seconds = RULES.blockedRetrySeconds[tries];
           next.attempts = tries + 1;
           next.retryAt = Date.now() + seconds * 1000;
           log.warn('Queue: YouTube wants a sign-in, trying again', { title: next.title, attempt: next.attempts, seconds });
-          setTimeout(() => void pump(), seconds * 1000).unref();
+          setTimeout(() => {
+            // Der Timer selbst gibt den Titel frei. Er kann eine Millisekunde vor `retryAt`
+            // feuern; nur nach der Uhr wäre dann nichts fällig, und niemand weckt pump() noch mal.
+            next.retryAt = undefined;
+            void pump();
+          }, seconds * 1000).unref();
           continue;
         }
         log.warn('Queue: could not load track', { title: next.title, error: message });

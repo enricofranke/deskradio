@@ -63,6 +63,10 @@ const slow = new Map();
 const failDownload = new Set();
 /** YouTube will eine Anmeldung: so oft noch für diese Adresse. */
 const blocked = new Map();
+/** Dasselbe für die Abfrage von Titel und Länge. */
+const blockedProbe = new Map();
+const lookups = [];
+const BOT_CHECK = 'Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.';
 /** Jeder Download mit seinen Argumenten, für die Playlist-Tests. */
 const downloads = [];
 /** Downloads, die abgebrochen wurden, weil niemand sie mehr braucht. */
@@ -78,6 +82,11 @@ queue.useRunner(async (args, _timeoutMs, signal) => {
     return JSON.stringify({ _type: 'video', ...info, webpage_url: url });
   }
   if (args.includes('--dump-single-json')) {
+    lookups.push({ url, args });
+    if (blockedProbe.get(url) > 0) {
+      blockedProbe.set(url, blockedProbe.get(url) - 1);
+      throw new Error(BOT_CHECK);
+    }
     const info = catalog.get(url);
     if (!info) throw new Error('Video unavailable');
     return JSON.stringify({ ...info, webpage_url: url });
@@ -87,7 +96,7 @@ queue.useRunner(async (args, _timeoutMs, signal) => {
   if (failDownload.has(url)) throw new Error('HTTP Error 403: Forbidden');
   if (blocked.get(url) > 0) {
     blocked.set(url, blocked.get(url) - 1);
-    throw new Error('Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.');
+    throw new Error(BOT_CHECK);
   }
   downloads.push({ url, args });
   // --match-filter wie yt-dlp: ausgelassen heißt, es kommt nichts zurück.
@@ -1104,6 +1113,51 @@ test('übersprungen, während er noch lädt: Download bricht ab, der nächste So
     queue.clearPlaylist();
     await settle();
     empty();
+  }
+});
+
+test('Bot-Prüfung: Feuert der Timer einen Moment vor der Uhr, bleibt der Song trotzdem nicht hängen', async () => {
+  const retries = RULES.blockedRetrySeconds;
+  RULES.blockedRetrySeconds = [0.02];
+  const url = 'https://www.youtube.com/watch?v=vier';
+  const clock = Date.now;
+  blocked.set(url, 1);
+  try {
+    const { track } = queue.queueWish({ title: 'Vierter Song', duration: 200, isLive: false, source: 'Youtube', url, thumbnail: null }, '1', true);
+    await settle();
+    assert.equal(track.attempts, 1, 'einmal geblockt');
+    // Timer laufen nach einer anderen Uhr als Date.now(): hier geht die Wanduhr 50 ms nach.
+    Date.now = () => clock() - 50;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(track.status, 'ready', 'der zweite Versuch kam');
+  } finally {
+    Date.now = clock;
+    RULES.blockedRetrySeconds = retries;
+    blocked.clear();
+    empty();
+  }
+});
+
+test('Bot-Prüfung schon bei der Abfrage: gleich noch mal fragen, statt den Wunsch abzulehnen', async () => {
+  const url = 'https://www.youtube.com/watch?v=vier';
+  try {
+    blockedProbe.set(url, RULES.probeTries - 1);
+    let before = lookups.length;
+    assert.equal((await queue.checkWish(url, '1', true)).info?.title, 'Vierter Song');
+    assert.equal(lookups.length - before, RULES.probeTries);
+    assert(lookups.at(-1).args.includes('youtube:player_client=default,web_embedded'), 'mit dem Ersatz-Client');
+
+    blockedProbe.set(url, 99);
+    before = lookups.length;
+    assert.equal((await queue.checkWish(url, '1', true)).error, 'failed');
+    assert.equal(lookups.length - before, RULES.probeTries, 'nicht endlos');
+
+    // Ein anderer Fehler wird nicht besser, wenn man noch mal fragt.
+    before = lookups.length;
+    assert.equal((await queue.checkWish('https://www.youtube.com/watch?v=weg', '1', true)).error, 'failed');
+    assert.equal(lookups.length - before, 1);
+  } finally {
+    blockedProbe.clear();
   }
 });
 
